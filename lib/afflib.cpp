@@ -32,6 +32,7 @@
 
 #include <assert.h>
 #include <errno.h>
+#include <limits.h>
 
 
 // vnode implementations.
@@ -74,8 +75,10 @@ void af_initialize()
     assert(sizeof(struct af_segment_tail)==8);
     assert(sizeof(struct affkey)==AFFKEY_SIZE);
 
-    /* Make sure OpenSSL is working */
+#if OPENSSL_VERSION_NUMBER < 0x10100000L
+    /* Make sure OpenSSL is working (auto-initialized in OpenSSL 1.1.0+) */
     OpenSSL_add_all_algorithms();
+#endif
 
     const char *val = getenv(AFFLIB_CACHE_DEBUG);
     if(val) af_cache_debug = atoi(val);
@@ -637,47 +640,94 @@ int af_make_gid(AFFILE *af)
 
 
 /* Decrypt data and perform unblocking if necessary.
- * This could eliminate a memory copy by doing the decryption for everything
- * but the last block in place, and just doing a copy for the last block.
+ * Caller must hold AF_READLOCK(af).
+ * Uses a per-call EVP_CIPHER_CTX copied from the immutable af->crypto->dkey
+ * template so concurrent reads under AF_READLOCK do not share mutable state.
+ * Returns 0 on success, -1 on error (never fails open).
  */
-void af_aes_decrypt(AFFILE *af,const char *segname,unsigned char *data,size_t *datalen)
+static int af_aes_decrypt_buf(AFFILE *af,const char *segname,unsigned char *data,size_t *datalen)
 {
 #ifdef HAVE_AES_ENCRYPT
-    if(datalen==0) return;		// can't decrypt; no clue how long it is
+    if(datalen==0) return -1;		// can't decrypt; no clue how long it is
 
     /* An encrypted segment was retrieved; decrypt and trunc the length as necessary */
-    uint32_t extra = (*datalen) % AES_BLOCK_SIZE;
-    uint32_t pad = (AES_BLOCK_SIZE - extra) % AES_BLOCK_SIZE;
+    uint32_t extra = (*datalen) % AFF_AES_BLOCK_SIZE;
+    uint32_t pad = (AFF_AES_BLOCK_SIZE - extra) % AFF_AES_BLOCK_SIZE;
+
+    if(extra!=0 && *datalen < AFF_AES_BLOCK_SIZE){
+	*datalen = 0;			// something is wrong
+	return -1;
+    }
 
     if(data==0){			// just wants to find out new length
 	if(extra>0){
-	    *datalen -= AES_BLOCK_SIZE;
+	    *datalen -= AFF_AES_BLOCK_SIZE;
 	}
-	return;
+	return 0;
     }
 
-    if(extra!=0 && *datalen < AES_BLOCK_SIZE){
-	*datalen = 0;			// something is wrong
-	return;
+    *datalen -= extra;	// *datalen is now a multiple of AFF_AES_BLOCK_SIZE
+    if(*datalen == 0){
+	return 0;
+    }
+    if(!af->crypto || !af->crypto->dkey){
+	return -1;
     }
 
-    if(data==0){			// just report the new size
-	if(extra!=0) *datalen -= AES_BLOCK_SIZE; // a block was added
-	return;
-    }
-
-    *datalen -= extra;	// *datalen is now a multiple of AES_BLOCK_SIZE
     /* Create an IV */
-    unsigned char iv[AES_BLOCK_SIZE];
+    unsigned char iv[AFF_AES_BLOCK_SIZE];
     memset(iv,0,sizeof(iv));
     strlcpy((char *)iv,segname,sizeof(iv));
 
-    /* Decrypt! */
-    AF_READLOCK(af);
-    AES_cbc_encrypt(data,data,*datalen,&af->crypto->dkey,iv,AES_DECRYPT);
-    AF_UNLOCK(af);
+    /* Decrypt in place, using the stable EVP API (the legacy
+     * AES_cbc_encrypt is deprecated since OpenSSL 3.0 and hidden in
+     * no-deprecated OpenSSL 3.4+/4.0 builds). The EVP result is
+     * byte-identical to the legacy call for whole-block inputs.
+     */
+    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+    if(!ctx) return -1;
+
+    int ok = 0;
+    if(EVP_CIPHER_CTX_copy(ctx,af->crypto->dkey)==1 &&
+       EVP_DecryptInit_ex(ctx,NULL,NULL,NULL,iv)==1 &&
+       EVP_CIPHER_CTX_set_padding(ctx,0)==1){
+	const size_t max_chunk = (size_t)1 << 30; // 1 GiB: multiple of AFF_AES_BLOCK_SIZE and < INT_MAX
+	size_t total = *datalen;
+	size_t offset = 0;
+	ok = 1;
+	while(offset < total){
+	    int chunk = (int)((total - offset) > max_chunk ? max_chunk : (total - offset));
+	    int outlen = 0;
+	    if(EVP_DecryptUpdate(ctx,data + offset,&outlen,data + offset,chunk)!=1 || outlen!=chunk){
+		ok = 0;
+		break;
+	    }
+	    offset += (size_t)chunk;
+	}
+	if(ok){
+	    int flen = 0;
+	    unsigned char final_buf[AFF_AES_BLOCK_SIZE];
+	    if(EVP_DecryptFinal_ex(ctx,final_buf,&flen)!=1 || flen!=0){
+		ok = 0;
+	    }
+	}
+    }
+    EVP_CIPHER_CTX_free(ctx);
+    if(!ok) return -1;
+
     *datalen -= pad;	// remove the padding
+    return 0;
+#else
+    return -1;
 #endif
+}
+
+/* Kept for backwards symbol compatibility; internal callers use af_aes_decrypt_buf(). */
+void af_aes_decrypt(AFFILE *af,const char *segname,unsigned char *data,size_t *datalen)
+{
+    AF_READLOCK(af);
+    (void)af_aes_decrypt_buf(af,segname,data,datalen);
+    AF_UNLOCK(af);
 }
 
 
@@ -686,38 +736,57 @@ int af_get_seg(AFFILE *af,const char *segname,uint32_t *arg,unsigned char *data,
     AF_READLOCK(af);
     if(af->v->get_seg==0){
 	errno = ENOTSUP;
+	AF_UNLOCK(af);
 	return -1;	// not supported by this file system
     }
 #ifdef HAVE_AES_ENCRYPT
     /* If we have encryption and it is turned on, check for encrypted segment first */
-    if(AF_SEALING_VNODE(af) && af->crypto->auto_decrypt){
+    if(AF_SEALING_VNODE(af) && af->crypto && af->crypto->auto_decrypt){
 	size_t datalen_orig = datalen ? *datalen : 0;
 	char aesname[AF_MAX_NAME_LEN];
 	strlcpy(aesname,segname,sizeof(aesname));
 	strlcat(aesname,AF_AES256_SUFFIX,sizeof(aesname));
 	int r = (*af->v->get_seg)(af,aesname,arg,data,datalen);
 	if(r==0){
-	    af_aes_decrypt(af,segname,data,datalen);
+	    if(af_aes_decrypt_buf(af,segname,data,datalen)!=0){
+		AF_UNLOCK(af);
+		return -1;
+	    }
+	    AF_UNLOCK(af);
 	    return 0;
 	}
-	if(r==AF_ERROR_DATASMALL && datalen && (*datalen % AES_BLOCK_SIZE != 0)){
+	if(r==AF_ERROR_DATASMALL && datalen && (*datalen % AFF_AES_BLOCK_SIZE != 0)){
 	    /* Not enough space was provided to decrypt, probably because this was blocked out */
-	    size_t bigger_data_len = datalen_orig + AES_BLOCK_SIZE;
+	    if(datalen_orig > ((size_t)-1) - AFF_AES_BLOCK_SIZE){
+		AF_UNLOCK(af);
+		return -1;
+	    }
+	    size_t bigger_data_len = datalen_orig + AFF_AES_BLOCK_SIZE;
 	    unsigned char *bigger_data = (unsigned char *)malloc(bigger_data_len);
-	    if(!bigger_data) return -1;	// Malloc failed
+	    if(!bigger_data){
+		AF_UNLOCK(af);
+		return -1;	// Malloc failed
+	    }
 	    r = (*af->v->get_seg)(af,aesname,arg,bigger_data,&bigger_data_len);
 	    if(r!=0){
 		free(bigger_data);
+		AF_UNLOCK(af);
 		return -1;		// something deeper is wrong
 	    }
-	    af_aes_decrypt(af,segname,bigger_data,&bigger_data_len);
+	    if(af_aes_decrypt_buf(af,segname,bigger_data,&bigger_data_len)!=0){
+		free(bigger_data);
+		AF_UNLOCK(af);
+		return -1;
+	    }
 	    if(bigger_data_len > datalen_orig){
 		free(bigger_data);
+		AF_UNLOCK(af);
 		return -1;		// it's still too big
 	    }
 	    memcpy(data,bigger_data,bigger_data_len);
 	    *datalen = bigger_data_len;
 	    free(bigger_data);
+	    AF_UNLOCK(af);
 	    return 0;			// finally it fits
 	}
     }
@@ -742,7 +811,7 @@ int af_get_next_seg(AFFILE *af,char *segname,size_t segname_len,uint32_t *arg,
 #ifdef HAVE_AES_ENCRYPT
     if(AF_SEALING_VNODE(af)
        && ends_with(segname,AF_AES256_SUFFIX)
-       && af->crypto->auto_decrypt){
+       && af->crypto && af->crypto->auto_decrypt){
 	segname[strlen(segname)-strlen(AF_AES256_SUFFIX)] = 0;
 	/* An encrypted segment was retrieved.
 	 * If it fit, decrypt and return.
@@ -752,11 +821,14 @@ int af_get_next_seg(AFFILE *af,char *segname,size_t segname_len,uint32_t *arg,
 	 * so the caller normally leaves enough space.
 	 */
 	if(r==0){
-	    af_aes_decrypt(af,segname,data,datalen);
+	    if(af_aes_decrypt_buf(af,segname,data,datalen)!=0){
+		AF_UNLOCK(af);
+		return -1;
+	    }
 	    AF_UNLOCK(af);
 	    return 0;
 	}
-	if(r==AF_ERROR_DATASMALL && datalen && (*datalen % AES_BLOCK_SIZE !=0)){
+	if(r==AF_ERROR_DATASMALL && datalen && (*datalen % AFF_AES_BLOCK_SIZE !=0)){
 	    *datalen = datalen_orig;
 	    AF_UNLOCK(af);
 	    return af_get_seg(af,segname,arg,data,datalen);
@@ -809,8 +881,13 @@ int af_update_segf(AFFILE *af, const char *segname,
     unsigned char *newdata = 0;
     char aesname[AF_MAX_NAME_LEN];
     if(AF_SEALING(af) && ((flag & AF_SIGFLAG_NOSEAL)==0) && af->crypto->auto_encrypt){
+	if(!af->crypto->ekey){
+	    AF_UNLOCK(af);
+	    return -1;
+	}
+
 	/* Create an IV */
-	unsigned char iv[AES_BLOCK_SIZE];
+	unsigned char iv[AFF_AES_BLOCK_SIZE];
 	memset(iv,0,sizeof(iv));
 	strlcpy((char *)iv,segname,sizeof(iv));
 
@@ -820,32 +897,83 @@ int af_update_segf(AFFILE *af, const char *segname,
 	oldname = segname;
 	segname = aesname;
 
-	/* Figure out if we need to padd out for encryption. Allocate space and
+	/* Figure out if we need to pad out for encryption. Allocate space and
+	 * check for integer overflow before allocating.
 	 */
-	uint32_t extra = (datalen) % AES_BLOCK_SIZE;
-	uint32_t pad = (AES_BLOCK_SIZE - extra) % AES_BLOCK_SIZE;
-	newdata = (unsigned char *)malloc(datalen+pad+extra);
-	memset(newdata+datalen,pad+extra,pad); // PKCS7 uses 01 for one pad byte, 02 02 for two, etc.
-	/* Encrypt */
-	AES_cbc_encrypt((const unsigned char *)data,
-			newdata,
-			datalen+pad,&af->crypto->ekey,iv,AES_ENCRYPT);
+	uint32_t extra = (datalen) % AFF_AES_BLOCK_SIZE;
+	uint32_t pad = (AFF_AES_BLOCK_SIZE - extra) % AFF_AES_BLOCK_SIZE;
+	if(datalen > UINT32_MAX - (pad + extra)){
+	    errno = EOVERFLOW;
+	    AF_UNLOCK(af);
+	    return -1;
+	}
+	size_t alloc_len = (size_t)datalen + pad + extra;
+	newdata = (unsigned char *)malloc(alloc_len > 0 ? alloc_len : 1);
+	if(!newdata){
+	    AF_UNLOCK(af);
+	    return -1;
+	}
+	if(datalen > 0) memcpy(newdata,(const unsigned char *)data,datalen);
+	if(pad > 0) memset(newdata+datalen,pad+extra,pad); // PKCS7 uses 01 for one pad byte, 02 02 for two, etc.
+	if(extra > 0) memset(newdata+datalen+pad,0,extra);	// zero the trailing alignment region
+	/* Encrypt, using the stable EVP API (the legacy AES_cbc_encrypt is
+	 * deprecated since OpenSSL 3.0 and hidden in no-deprecated OpenSSL
+	 * 3.4+/4.0 builds). Encrypting from newdata also removes the legacy
+	 * over-read of 'pad' bytes past the caller's data buffer.
+	 */
+	size_t enc_len = (size_t)datalen + pad;
+	if(enc_len > 0){
+	    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+	    int ok = 0;
+	    if(ctx &&
+	       EVP_CIPHER_CTX_copy(ctx,af->crypto->ekey)==1 &&
+	       EVP_EncryptInit_ex(ctx,NULL,NULL,NULL,iv)==1 &&
+	       EVP_CIPHER_CTX_set_padding(ctx,0)==1){
+		const size_t max_chunk = (size_t)1 << 30; // 1 GiB: multiple of AFF_AES_BLOCK_SIZE and < INT_MAX
+		size_t offset = 0;
+		ok = 1;
+		while(offset < enc_len){
+		    int chunk = (int)((enc_len - offset) > max_chunk ? max_chunk : (enc_len - offset));
+		    int ctlen = 0;
+		    if(EVP_EncryptUpdate(ctx,newdata + offset,&ctlen,newdata + offset,chunk)!=1 || ctlen!=chunk){
+			ok = 0;
+			break;
+		    }
+		    offset += (size_t)chunk;
+		}
+		if(ok){
+		    int flen = 0;
+		    unsigned char final_buf[AFF_AES_BLOCK_SIZE];
+		    if(EVP_EncryptFinal_ex(ctx,final_buf,&flen)!=1 || flen!=0){
+			ok = 0;
+		    }
+		}
+	    }
+	    EVP_CIPHER_CTX_free(ctx);
+	    if(!ok){
+		OPENSSL_cleanse(newdata,alloc_len);
+		free(newdata);
+		AF_UNLOCK(af);
+		return -1;
+	    }
+	}
 	data = newdata;			// we will write this out
 	datalen += pad + extra;
     }
 #endif
     int r = (*af->v->update_seg)(af,segname,arg,data,datalen); // actually update the segment
-    if(r < 0)
-        { AF_UNLOCK(af); return r; }
+    if(r < 0){
+#ifdef HAVE_AES_ENCRYPT
+	if(newdata) free(newdata);
+#endif
+	AF_UNLOCK(af);
+	return r;
+    }
 
     af->bytes_written += datalen;
 #ifdef HAVE_AES_ENCRYPT
     /* if we encrypted, make sure the unencrypted segment is deleted */
     if(oldname && af->v->del_seg) (*af->v->del_seg)(af,oldname);
-    if(newdata){
-	free(newdata);		// free any allocated data
-	newdata = 0;
-    }
 #endif
     /* If we wrote out an unencrypted segment, make sure that the corresopnding encrypted
      * segment is deleted.
@@ -869,6 +997,12 @@ int af_update_segf(AFFILE *af, const char *segname,
        && !ends_with(segname,AF_SIG256_SUFFIX)){
 	// return code doesn't matter; it's either signed or not.
 	af_sign_seg3(af,segname,arg,signdata,datalen,AF_SIGNATURE_MODE0);
+    }
+#endif
+#ifdef HAVE_AES_ENCRYPT
+    if(newdata){
+	free(newdata);		// free any allocated data
+	newdata = 0;
     }
 #endif
     AF_UNLOCK(af);

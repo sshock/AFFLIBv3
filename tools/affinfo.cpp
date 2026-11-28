@@ -18,8 +18,7 @@
 
 #include <ctype.h>
 #include <zlib.h>
-#include <openssl/md5.h>
-#include <openssl/sha.h>
+#include <openssl/evp.h>
 #include <assert.h>
 
 #include <algorithm>
@@ -189,21 +188,56 @@ void validate(const char *infile)
 	last = *i;
     }
 
-    /* Set up the hash machinery */
-    MD5_CTX md5;
-    MD5_Init(&md5);
+    /* Set up the hash machinery (via the stable EVP API; the low-level
+     * MD5 and SHA1 state functions are deprecated since OpenSSL 3.0) */
+    EVP_MD_CTX *md5ctx = NULL;
+    EVP_MD_CTX *sha1ctx = NULL;
+    if(opt_validate & VALIDATE_MD5){
+        const EVP_MD *md5_md = EVP_md5();
+        md5ctx = EVP_MD_CTX_new();
+        if(!md5ctx || !md5_md || EVP_DigestInit_ex(md5ctx,md5_md,NULL)!=1){
+            fprintf(stderr,"affinfo: failed to initialize MD5 digest\n");
+            affinfo_error_code |= ERROR_MD5;
+            EVP_MD_CTX_free(md5ctx);
+            af_close(af);
+            return;
+        }
+    }
+    if(opt_validate & VALIDATE_SHA1){
+        const EVP_MD *sha1_md = EVP_sha1();
+        sha1ctx = EVP_MD_CTX_new();
+        if(!sha1ctx || !sha1_md || EVP_DigestInit_ex(sha1ctx,sha1_md,NULL)!=1){
+            fprintf(stderr,"affinfo: failed to initialize SHA1 digest\n");
+            affinfo_error_code |= ERROR_SHA1;
+            EVP_MD_CTX_free(md5ctx);
+            EVP_MD_CTX_free(sha1ctx);
+            af_close(af);
+            return;
+        }
+    }
 
-    SHA_CTX sha;
-    SHA1_Init(&sha);
-    
     uint64_t total_bytes = 0;
     while(!af_eof(af)){
 	unsigned char buf[65536];		// a decent size
 	size_t bytes = af_read(af,buf,sizeof(buf));
 	if(bytes==0) break;		// reached sparse region of file
 	total_bytes += bytes;
-	if(opt_validate & VALIDATE_MD5) MD5_Update(&md5,buf,bytes);
-	if(opt_validate & VALIDATE_SHA1) SHA1_Update(&sha,buf,bytes);
+	if((opt_validate & VALIDATE_MD5) && EVP_DigestUpdate(md5ctx,buf,bytes)!=1){
+	    fprintf(stderr,"affinfo: MD5 digest update failed\n");
+	    affinfo_error_code |= ERROR_MD5;
+	    EVP_MD_CTX_free(md5ctx);
+	    EVP_MD_CTX_free(sha1ctx);
+	    af_close(af);
+	    return;
+	}
+	if((opt_validate & VALIDATE_SHA1) && EVP_DigestUpdate(sha1ctx,buf,bytes)!=1){
+	    fprintf(stderr,"affinfo: SHA1 digest update failed\n");
+	    affinfo_error_code |= ERROR_SHA1;
+	    EVP_MD_CTX_free(md5ctx);
+	    EVP_MD_CTX_free(sha1ctx);
+	    af_close(af);
+	    return;
+	}
     }
     
     /* Finish the hash calculations and write to the db */
@@ -212,25 +246,31 @@ void validate(const char *infile)
 	unsigned char md5_stored[16];
 	size_t md5len = sizeof(md5_stored);
 	unsigned char md5_computed[16];
+	unsigned int md5_outlen = 0;
 	char buf[256];
-	
-	MD5_Final(md5_computed,&md5);
-	printf("computed md5: %s\n",
-	       af_hexbuf(buf,sizeof(buf),md5_computed,16,opt_hexbuf));
-	if(af_get_seg(af,AF_MD5,0,md5_stored,&md5len)==0){
-	    printf("  stored md5: %s ",
-		   af_hexbuf(buf,sizeof(buf),md5_stored,16,opt_hexbuf));
-	    if(md5len==16 && !memcmp((const char *)md5_stored,
-				     (const char *)md5_computed,16)){
-		printf(" MATCH\n");
-	    }
-	    else {
-		printf(" NO MATCH!\n");
-        affinfo_error_code |= ERROR_MD5;
-	    }
+
+	if(EVP_DigestFinal_ex(md5ctx,md5_computed,&md5_outlen)!=1 || md5_outlen!=16){
+	    fprintf(stderr,"affinfo: MD5 digest finalization failed\n");
+	    affinfo_error_code |= ERROR_MD5;
 	}
 	else {
-	    printf("(no MD5 in AFF file)\n");
+	    printf("computed md5: %s\n",
+		   af_hexbuf(buf,sizeof(buf),md5_computed,16,opt_hexbuf));
+	    if(af_get_seg(af,AF_MD5,0,md5_stored,&md5len)==0){
+		printf("  stored md5: %s ",
+		       af_hexbuf(buf,sizeof(buf),md5_stored,16,opt_hexbuf));
+		if(md5len==16 && !memcmp((const char *)md5_stored,
+					 (const char *)md5_computed,16)){
+		    printf(" MATCH\n");
+		}
+		else {
+		    printf(" NO MATCH!\n");
+		    affinfo_error_code |= ERROR_MD5;
+		}
+	    }
+	    else {
+		printf("(no MD5 in AFF file)\n");
+	    }
 	}
     }
     
@@ -239,26 +279,35 @@ void validate(const char *infile)
 	unsigned char sha1_stored[20];
 	size_t sha1len = sizeof(sha1_stored);
 	unsigned char sha1_computed[20];
+	unsigned int sha1_outlen = 0;
 	char buf[256];
 	
-	SHA1_Final(sha1_computed,&sha);
-	printf("computed sha1: %s \n",af_hexbuf(buf,sizeof(buf),sha1_computed,20,opt_hexbuf));
-	if(af_get_seg(af,AF_SHA1,0,sha1_stored,&sha1len)==0){
-	    printf("  stored sha1: %s ",af_hexbuf(buf,sizeof(buf),sha1_stored,20,opt_hexbuf));
-	    if(sha1len==20 && !memcmp((const char *)sha1_stored,
-				      (const char *)sha1_computed,20)){
-		printf(" MATCH\n");
-	    }
-	    else {
-		printf(" NO MATCH!\n");
-        affinfo_error_code |= ERROR_SHA1;
-	    }
+	if(EVP_DigestFinal_ex(sha1ctx,sha1_computed,&sha1_outlen)!=1 || sha1_outlen!=20){
+	    fprintf(stderr,"affinfo: SHA1 digest finalization failed\n");
+	    affinfo_error_code |= ERROR_SHA1;
 	}
 	else {
-	    printf("(no SHA1 in AFF file)\n");
+	    printf("computed sha1: %s \n",af_hexbuf(buf,sizeof(buf),sha1_computed,20,opt_hexbuf));
+	    if(af_get_seg(af,AF_SHA1,0,sha1_stored,&sha1len)==0){
+		printf("  stored sha1: %s ",af_hexbuf(buf,sizeof(buf),sha1_stored,20,opt_hexbuf));
+		if(sha1len==20 && !memcmp((const char *)sha1_stored,
+					  (const char *)sha1_computed,20)){
+		    printf(" MATCH\n");
+		}
+		else {
+		    printf(" NO MATCH!\n");
+		    affinfo_error_code |= ERROR_SHA1;
+		}
+	    }
+	    else {
+		printf("(no SHA1 in AFF file)\n");
+	    }
 	}
     }
-    
+
+    EVP_MD_CTX_free(md5ctx);
+    EVP_MD_CTX_free(sha1ctx);
+
     af_close(af);
 }
 
@@ -415,10 +464,29 @@ void print_info(AFFILE *af,const char *segname)
     cc = output_line + strlen(output_line);
 
     if(opt_preview_md5){
-	u_char md5[32];
-	MD5(data,data_len,md5);
-	memcpy(data,md5,32);
-	data_len = 32;
+        /* Show an MD5 preview of the segment (16 bytes).
+         * (Previously this used an oversized 32-byte buffer and copied 16
+         *  bytes of stack garbage after the hash; fixed while migrating
+         *  off the deprecated one-shot MD5() API.) */
+	u_char md5[16];
+	if(af_MD5((const unsigned char *)data,data_len,md5)!=0){
+	    fprintf(stderr,"affinfo: failed to compute MD5 preview for segment %s\n",segname);
+	    affinfo_error_code |= ERROR_MD5;
+	    goto done;
+	}
+	if(data_len < sizeof(md5)){
+	    unsigned char *md5_data = (unsigned char *)malloc(sizeof(md5));
+	    if(!md5_data){
+		fprintf(stderr,"affinfo: out of memory\n");
+		goto done;
+	    }
+	    free(data);
+	    data = md5_data;
+	}
+	memcpy(data,md5,sizeof(md5));
+	data_len = sizeof(md5);
+	display_len = sizeof(md5);
+	dots = 0;
     }
     if(display_as_hex(segname,display_len)){
 	char buf[82];
@@ -481,8 +549,10 @@ void print_info(AFFILE *af,const char *segname)
 	    goto skip1;
 	}
 	
-	MD5(page_data,page_data_len,hash_calc);
-	if(memcmp(hash_buf,hash_calc,sizeof(hash_buf))!=0){
+	if(af_MD5((const unsigned char *)page_data,page_data_len,hash_calc)!=0){
+	    printf("** MD5 CALCULATION FAILED ** ");
+	    affinfo_error_code |= ERROR_MD5;
+	} else if(memcmp(hash_buf,hash_calc,sizeof(hash_buf))!=0){
 	    char hb[32];
 	    printf("** HASH INVALID **\n%30s Calculated %s\n","",
 		   af_hexbuf(hb,sizeof(hb),hash_calc,16,opt_hexbuf));

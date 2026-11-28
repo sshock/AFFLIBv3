@@ -24,7 +24,7 @@
 #include "qemu-common.h"
 #include "block_int.h"
 #include <zlib.h>
-#include "aes.h"
+#include <openssl/evp.h>
 
 /**************************************************************/
 /* QEMU COW block driver with compression and encryption support */
@@ -71,8 +71,8 @@ typedef struct BDRVQcowState {
     uint64_t cluster_cache_offset;
     uint32_t crypt_method; /* current crypt method, 0 if no key yet */
     uint32_t crypt_method_header;
-    AES_KEY aes_encrypt_key;
-    AES_KEY aes_decrypt_key;
+    EVP_CIPHER_CTX *aes_encrypt_key;
+    EVP_CIPHER_CTX *aes_decrypt_key;
 } BDRVQcowState;
 
 static int decompress_cluster(BDRVQcowState *s, uint64_t cluster_offset);
@@ -177,6 +177,7 @@ static int qcow_set_key(BlockDriverState *bs, const char *key)
     BDRVQcowState *s = bs->opaque;
     uint8_t keybuf[16];
     int len, i;
+    EVP_CIPHER_CTX *ekey, *dkey;
 
     memset(keybuf, 0, 16);
     len = strlen(key);
@@ -187,56 +188,105 @@ static int qcow_set_key(BlockDriverState *bs, const char *key)
     for(i = 0;i < len;i++) {
         keybuf[i] = key[i];
     }
-    s->crypt_method = s->crypt_method_header;
 
-    if (AES_set_encrypt_key(keybuf, 128, &s->aes_encrypt_key) != 0)
+    /* Expand the key into immutable template EVP cipher contexts.
+     * (The legacy AES_set_encrypt_key/AES_set_decrypt_key calls are
+     * deprecated since OpenSSL 3.0 and hidden in no-deprecated OpenSSL
+     * 3.4+/4.0 builds.) encrypt_sectors() copies from these templates
+     * into a per-call context so concurrent/AIO operations never share
+     * mutable cipher state. */
+    ekey = EVP_CIPHER_CTX_new();
+    dkey = EVP_CIPHER_CTX_new();
+    if (!ekey || !dkey) {
+        EVP_CIPHER_CTX_free(ekey);
+        EVP_CIPHER_CTX_free(dkey);
+        OPENSSL_cleanse(keybuf, sizeof(keybuf));
         return -1;
-    if (AES_set_decrypt_key(keybuf, 128, &s->aes_decrypt_key) != 0)
-        return -1;
-#if 0
-    /* test */
-    {
-        uint8_t in[16];
-        uint8_t out[16];
-        uint8_t tmp[16];
-        for(i=0;i<16;i++)
-            in[i] = i;
-        AES_encrypt(in, tmp, &s->aes_encrypt_key);
-        AES_decrypt(tmp, out, &s->aes_decrypt_key);
-        for(i = 0; i < 16; i++)
-            printf(" %02x", tmp[i]);
-        printf("\n");
-        for(i = 0; i < 16; i++)
-            printf(" %02x", out[i]);
-        printf("\n");
     }
-#endif
+    if (EVP_EncryptInit_ex(ekey, EVP_aes_128_cbc(), NULL, keybuf, NULL) != 1 ||
+        EVP_DecryptInit_ex(dkey, EVP_aes_128_cbc(), NULL, keybuf, NULL) != 1 ||
+        EVP_CIPHER_CTX_set_padding(ekey, 0) != 1 ||
+        EVP_CIPHER_CTX_set_padding(dkey, 0) != 1) {
+        EVP_CIPHER_CTX_free(ekey);
+        EVP_CIPHER_CTX_free(dkey);
+        OPENSSL_cleanse(keybuf, sizeof(keybuf));
+        return -1;
+    }
+    OPENSSL_cleanse(keybuf, sizeof(keybuf));
+
+    EVP_CIPHER_CTX_free(s->aes_encrypt_key);
+    EVP_CIPHER_CTX_free(s->aes_decrypt_key);
+    s->aes_encrypt_key = ekey;
+    s->aes_decrypt_key = dkey;
+    s->crypt_method = s->crypt_method_header;
     return 0;
 }
 
 /* The crypt function is compatible with the linux cryptoloop
    algorithm for < 4 GB images. NOTE: out_buf == in_buf is
-   supported */
-static void encrypt_sectors(BDRVQcowState *s, int64_t sector_num,
-                            uint8_t *out_buf, const uint8_t *in_buf,
-                            int nb_sectors, int enc,
-                            const AES_KEY *key)
+   supported.
+   'key' is the immutable template EVP_CIPHER_CTX created by qcow_set_key;
+   'enc' is 1 to encrypt and 0 to decrypt (mirroring AES_ENCRYPT/AES_DECRYPT).
+   Returns 0 on success, -1 on error. */
+static int encrypt_sectors(BDRVQcowState *s, int64_t sector_num,
+                           uint8_t *out_buf, const uint8_t *in_buf,
+                           int nb_sectors, int enc,
+                           const EVP_CIPHER_CTX *key)
 {
     union {
         uint64_t ll[2];
         uint8_t b[16];
     } ivec;
-    int i;
+    EVP_CIPHER_CTX *ctx;
+    int i, len, flen;
+    uint8_t final_buf[16];
+
+    if (nb_sectors <= 0)
+        return 0;
+    if (!key)
+        return -1;
+
+    ctx = EVP_CIPHER_CTX_new();
+    if (!ctx)
+        return -1;
+    if (EVP_CIPHER_CTX_copy(ctx, key) != 1) {
+        EVP_CIPHER_CTX_free(ctx);
+        return -1;
+    }
 
     for(i = 0; i < nb_sectors; i++) {
         ivec.ll[0] = cpu_to_le64(sector_num);
         ivec.ll[1] = 0;
-        AES_cbc_encrypt(in_buf, out_buf, 512, key,
-                        ivec.b, enc);
+        len = 0;
+        flen = 0;
+        if (enc) {
+            /* re-init: same cipher and key, fresh per-sector IV */
+            if (EVP_EncryptInit_ex(ctx, NULL, NULL, NULL, ivec.b) != 1 ||
+                EVP_CIPHER_CTX_set_padding(ctx, 0) != 1 ||
+                EVP_EncryptUpdate(ctx, out_buf, &len, in_buf, 512) != 1 ||
+                len != 512 ||
+                EVP_EncryptFinal_ex(ctx, final_buf, &flen) != 1 ||
+                flen != 0) {
+                EVP_CIPHER_CTX_free(ctx);
+                return -1;
+            }
+        } else {
+            if (EVP_DecryptInit_ex(ctx, NULL, NULL, NULL, ivec.b) != 1 ||
+                EVP_CIPHER_CTX_set_padding(ctx, 0) != 1 ||
+                EVP_DecryptUpdate(ctx, out_buf, &len, in_buf, 512) != 1 ||
+                len != 512 ||
+                EVP_DecryptFinal_ex(ctx, final_buf, &flen) != 1 ||
+                flen != 0) {
+                EVP_CIPHER_CTX_free(ctx);
+                return -1;
+            }
+        }
         sector_num++;
         in_buf += 512;
         out_buf += 512;
     }
+    EVP_CIPHER_CTX_free(ctx);
+    return 0;
 }
 
 /* 'allocate' is:
@@ -353,10 +403,11 @@ static uint64_t get_cluster_offset(BlockDriverState *bs,
                     memset(s->cluster_data + 512, 0x00, 512);
                     for(i = 0; i < s->cluster_sectors; i++) {
                         if (i < n_start || i >= n_end) {
-                            encrypt_sectors(s, start_sect + i,
-                                            s->cluster_data,
-                                            s->cluster_data + 512, 1, 1,
-                                            &s->aes_encrypt_key);
+                            if (encrypt_sectors(s, start_sect + i,
+                                                s->cluster_data,
+                                                s->cluster_data + 512, 1, 1,
+                                                s->aes_encrypt_key) < 0)
+                                return 0;
                             if (bdrv_pwrite(s->hd, cluster_offset + i * 512,
                                             s->cluster_data, 512) != 512)
                                 return -1;
@@ -475,8 +526,9 @@ static int qcow_read(BlockDriverState *bs, int64_t sector_num,
             if (ret != n * 512)
                 return -1;
             if (s->crypt_method) {
-                encrypt_sectors(s, sector_num, buf, buf, n, 0,
-                                &s->aes_decrypt_key);
+                if (encrypt_sectors(s, sector_num, buf, buf, n, 0,
+                                    s->aes_decrypt_key) < 0)
+                    return -1;
             }
         }
         nb_sectors -= n;
@@ -505,8 +557,9 @@ static int qcow_write(BlockDriverState *bs, int64_t sector_num,
         if (!cluster_offset)
             return -1;
         if (s->crypt_method) {
-            encrypt_sectors(s, sector_num, s->cluster_data, buf, n, 1,
-                            &s->aes_encrypt_key);
+            if (encrypt_sectors(s, sector_num, s->cluster_data, buf, n, 1,
+                                s->aes_encrypt_key) < 0)
+                return -1;
             ret = bdrv_pwrite(s->hd, cluster_offset + index_in_cluster * 512,
                               s->cluster_data, n * 512);
         } else {
@@ -556,9 +609,12 @@ static void qcow_aio_read_cb(void *opaque, int ret)
         /* nothing to do */
     } else {
         if (s->crypt_method) {
-            encrypt_sectors(s, acb->sector_num, acb->buf, acb->buf,
-                            acb->n, 0,
-                            &s->aes_decrypt_key);
+            if (encrypt_sectors(s, acb->sector_num, acb->buf, acb->buf,
+                                acb->n, 0,
+                                s->aes_decrypt_key) < 0) {
+                ret = -EIO;
+                goto fail;
+            }
         }
     }
 
@@ -681,8 +737,11 @@ static void qcow_aio_write_cb(void *opaque, int ret)
                 goto fail;
             }
         }
-        encrypt_sectors(s, acb->sector_num, acb->cluster_data, acb->buf,
-                        acb->n, 1, &s->aes_encrypt_key);
+        if (encrypt_sectors(s, acb->sector_num, acb->cluster_data, acb->buf,
+                            acb->n, 1, s->aes_encrypt_key) < 0) {
+            ret = -EIO;
+            goto fail;
+        }
         src_buf = acb->cluster_data;
     } else {
         src_buf = acb->buf;
@@ -733,6 +792,10 @@ static void qcow_close(BlockDriverState *bs)
     qemu_free(s->cluster_cache);
     qemu_free(s->cluster_data);
     bdrv_delete(s->hd);
+    EVP_CIPHER_CTX_free(s->aes_encrypt_key);
+    s->aes_encrypt_key = NULL;
+    EVP_CIPHER_CTX_free(s->aes_decrypt_key);
+    s->aes_decrypt_key = NULL;
 }
 
 static int qcow_create(const char *filename, int64_t total_size,

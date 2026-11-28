@@ -25,11 +25,9 @@ using namespace std;
 #include <cstring>
 #endif
 
-/* Support OpenSSL before 1.1.0 */
-#if OPENSSL_VERSION_NUMBER < 0x10100000L || defined(LIBRESSL_VERSION_NUMBER)
-#define EVP_MD_CTX_new EVP_MD_CTX_create
-#define EVP_MD_CTX_free EVP_MD_CTX_destroy
-#endif
+/* Note: support for OpenSSL before 1.1.0 and LibreSSL before 2.7.0
+ * (EVP_MD_CTX_new/free aliases) is provided in include/afflib/afflib_i.h
+ */
 
 
 /****************************************************************
@@ -76,21 +74,75 @@ void af_crypto_allocate(AFFILE *af)
 }
 
 
-/** compute SHA256.
+/** compute MD5 using the stable EVP API (the one-shot MD5() function is
+ * deprecated since OpenSSL 3.0).
+ * Return 0 if success, -1 if error.
+ */
+int af_MD5(const unsigned char *data,size_t datalen,unsigned char md[16])
+{
+    if(!md || (datalen > 0 && !data)) return -1;
+
+    const EVP_MD *md5 = EVP_md5();
+    if(!md5) return -1;
+
+    unsigned int md5_buflen = 0;
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    if(!ctx) return -1;
+    if(EVP_DigestInit_ex(ctx,md5,NULL)!=1 ||
+       (datalen > 0 && EVP_DigestUpdate(ctx,data,datalen)!=1) ||
+       EVP_DigestFinal_ex(ctx,md,&md5_buflen)!=1 ||
+       md5_buflen != 16){
+        EVP_MD_CTX_free(ctx);
+        return -1;
+    }
+    EVP_MD_CTX_free(ctx);
+    return 0;
+}
+
+/** compute SHA1 using the stable EVP API (the one-shot SHA1() function is
+ * deprecated since OpenSSL 3.0).
+ * Return 0 if success, -1 if error.
+ */
+int af_sha1(const unsigned char *data,size_t datalen,unsigned char md[20])
+{
+    if(!md || (datalen > 0 && !data)) return -1;
+
+    const EVP_MD *sha1 = EVP_sha1();
+    if(!sha1) return -1;
+
+    unsigned int sha1_buflen = 0;
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    if(!ctx) return -1;
+    if(EVP_DigestInit_ex(ctx,sha1,NULL)!=1 ||
+       (datalen > 0 && EVP_DigestUpdate(ctx,data,datalen)!=1) ||
+       EVP_DigestFinal_ex(ctx,md,&sha1_buflen)!=1 ||
+       sha1_buflen != 20){
+        EVP_MD_CTX_free(ctx);
+        return -1;
+    }
+    EVP_MD_CTX_free(ctx);
+    return 0;
+}
+
+/** compute SHA256 using the stable EVP API.
  * Return 0 if success, -1 if error.
  */
 int af_SHA256(const unsigned char *data,size_t datalen,unsigned char md[32])
 {
-    const EVP_MD *sha256 = EVP_get_digestbyname("SHA256");
+    if(!md || (datalen > 0 && !data)) return -1;
+
+    const EVP_MD *sha256 = EVP_sha256();
     if(!sha256) return -1;
 
-    uint32_t sha256_buflen = 32;
+    unsigned int sha256_buflen = 0;
     EVP_MD_CTX *ctx = EVP_MD_CTX_new();
-    EVP_DigestInit(ctx,sha256);
-    EVP_DigestUpdate(ctx,data,datalen);
-    if(EVP_DigestFinal(ctx,md,&sha256_buflen)!=1){ // EVP_DigestFinal returns 1 for success
-	EVP_MD_CTX_free(ctx);
-	return -1;
+    if(!ctx) return -1;
+    if(EVP_DigestInit_ex(ctx,sha256,NULL)!=1 ||
+       (datalen > 0 && EVP_DigestUpdate(ctx,data,datalen)!=1) ||
+       EVP_DigestFinal_ex(ctx,md,&sha256_buflen)!=1 ||
+       sha256_buflen != 32){
+        EVP_MD_CTX_free(ctx);
+        return -1;
     }
     EVP_MD_CTX_free(ctx);
     return 0;
@@ -98,9 +150,11 @@ int af_SHA256(const unsigned char *data,size_t datalen,unsigned char md[32])
 
 void af_crypto_deallocate(AFFILE *af)
 {
-#ifdef AES_BLOCK_SIZE
-    memset(&af->crypto->ekey,0,sizeof(af->crypto->ekey));
-    memset(&af->crypto->dkey,0,sizeof(af->crypto->dkey));
+#ifdef HAVE_AES_ENCRYPT
+    EVP_CIPHER_CTX_free(af->crypto->ekey);	// EVP_CIPHER_CTX_free(NULL) is a no-op
+    af->crypto->ekey = 0;
+    EVP_CIPHER_CTX_free(af->crypto->dkey);	// EVP_CIPHER_CTX_free(NULL) is a no-op
+    af->crypto->dkey = 0;
 #endif
 #ifdef HAVE_PEM_READ_BIO_RSA_PUBKEY
     if(af->crypto->sign_privkey){
@@ -126,17 +180,53 @@ int af_set_aes_key(AFFILE *af,const unsigned char *userKey,const int bits)
 #ifdef HAVE_AES_ENCRYPT
     if(af->crypto->sealing_key_set){
 	if(userKey==0){			// key was set and it is being cleared
+	    EVP_CIPHER_CTX_free(af->crypto->ekey);
+	    af->crypto->ekey = 0;
+	    EVP_CIPHER_CTX_free(af->crypto->dkey);
+	    af->crypto->dkey = 0;
 	    af->crypto->sealing_key_set = 0;
 	    return 0;
 	}
 	return AF_ERROR_KEY_SET;		// key is already set
     }
-    int r;
-    r = AES_set_encrypt_key(userKey,bits,&af->crypto->ekey);
-    if(r) return r;
 
-    r = AES_set_decrypt_key(userKey,bits,&af->crypto->dkey);
-    if(r) return r;
+    /* Set up immutable template EVP cipher contexts. The legacy
+     * AES_set_encrypt_key/AES_set_decrypt_key calls are deprecated since
+     * OpenSSL 3.0 and hidden in no-deprecated OpenSSL 3.4+/4.0 builds, so
+     * we use the stable EVP API instead. Callers copy these templates into
+     * per-operation contexts via EVP_CIPHER_CTX_copy() so concurrent reads
+     * under AF_READLOCK do not share mutable cipher state.
+     */
+    const unsigned char *key = userKey;
+    if(key==0 || bits<=0 || (bits%8)!=0) return -1;	// invalid key length
+    size_t keylen = (size_t)bits/8;
+    if(keylen<16 || keylen>32) return -1;	// invalid key length
+    const EVP_CIPHER *cipher =
+        (bits==128) ? EVP_aes_128_cbc() :
+        (bits==192) ? EVP_aes_192_cbc() :
+        (bits==256) ? EVP_aes_256_cbc() : 0;
+    if(!cipher) return -1;
+
+    EVP_CIPHER_CTX *ekey = EVP_CIPHER_CTX_new();
+    EVP_CIPHER_CTX *dkey = EVP_CIPHER_CTX_new();
+    if(!ekey || !dkey){
+        EVP_CIPHER_CTX_free(ekey);
+        EVP_CIPHER_CTX_free(dkey);
+        return -1;
+    }
+    if(EVP_EncryptInit_ex(ekey,cipher,NULL,key,NULL)!=1 ||	// sets cipher+key, no IV yet
+       EVP_DecryptInit_ex(dkey,cipher,NULL,key,NULL)!=1 ||
+       EVP_CIPHER_CTX_set_padding(ekey,0)!=1 ||
+       EVP_CIPHER_CTX_set_padding(dkey,0)!=1){
+        EVP_CIPHER_CTX_free(ekey);
+        EVP_CIPHER_CTX_free(dkey);
+        return -1;
+    }
+
+    EVP_CIPHER_CTX_free(af->crypto->ekey);
+    EVP_CIPHER_CTX_free(af->crypto->dkey);
+    af->crypto->ekey = ekey;
+    af->crypto->dkey = dkey;
 
     af->crypto->sealing_key_set = 1;
     af->crypto->auto_encrypt = 1;	// default
@@ -162,7 +252,9 @@ int af_save_aes_key_with_passphrase(AFFILE *af,const char *passphrase, const u_c
 
     /* Make an encrypted copy of the AFFkey */
     unsigned char passphrase_hash[32];
-    af_SHA256((const unsigned char *)passphrase, strlen(passphrase), passphrase_hash);
+    if(af_SHA256((const unsigned char *)passphrase, strlen(passphrase), passphrase_hash)){
+        return AF_ERROR_NO_SHA256;
+    }
 
     struct affkey affkey_seg;
     assert(sizeof(affkey_seg)==AFFKEY_SIZE);
@@ -172,18 +264,44 @@ int af_save_aes_key_with_passphrase(AFFILE *af,const char *passphrase, const u_c
     memcpy(affkey_seg.version,(u_char *)&version_number,4);
     memcpy(affkey_seg.affkey_aes256,affkey,32);
 
-    /* Use the hash to encrypt the key and all zeros */
-    AES_KEY ekey;
-    AES_set_encrypt_key(passphrase_hash,256,&ekey);
-    AES_encrypt(affkey_seg.affkey_aes256,
-		affkey_seg.affkey_aes256,&ekey);
-    AES_encrypt(affkey_seg.affkey_aes256+AES_BLOCK_SIZE,
-		affkey_seg.affkey_aes256+AES_BLOCK_SIZE,&ekey);
-    AES_encrypt(affkey_seg.zeros_aes256,affkey_seg.zeros_aes256,&ekey);
+    /* Use the hash to encrypt the key and all zeros.
+     * (AES-256-ECB, three 16-byte blocks, via the stable EVP API --
+     * the legacy AES_set_encrypt_key/AES_encrypt are deprecated since
+     * OpenSSL 3.0. The result is byte-identical to the legacy code.)
+     */
+    EVP_CIPHER_CTX *ectx = EVP_CIPHER_CTX_new();
+    if(!ectx){
+        OPENSSL_cleanse(passphrase_hash,sizeof(passphrase_hash));
+        OPENSSL_cleanse(&affkey_seg,sizeof(affkey_seg)); // erase the temp data
+        return -1;
+    }
+    int blen1 = 0, blen2 = 0, blen3 = 0, flen = 0, ok = 0;
+    unsigned char final_buf[AFF_AES_BLOCK_SIZE];
+    if(EVP_EncryptInit_ex(ectx,EVP_aes_256_ecb(),NULL,passphrase_hash,NULL)==1 &&
+       EVP_CIPHER_CTX_set_padding(ectx,0)==1){	// must be called after Init_ex
+        ok =  EVP_EncryptUpdate(ectx,affkey_seg.affkey_aes256,&blen1,
+                                affkey_seg.affkey_aes256,AFF_AES_BLOCK_SIZE)==1
+           && blen1 == AFF_AES_BLOCK_SIZE
+           && EVP_EncryptUpdate(ectx,affkey_seg.affkey_aes256+AFF_AES_BLOCK_SIZE,&blen2,
+                                affkey_seg.affkey_aes256+AFF_AES_BLOCK_SIZE,AFF_AES_BLOCK_SIZE)==1
+           && blen2 == AFF_AES_BLOCK_SIZE
+           && EVP_EncryptUpdate(ectx,affkey_seg.zeros_aes256,&blen3,
+                                affkey_seg.zeros_aes256,AFF_AES_BLOCK_SIZE)==1
+           && blen3 == AFF_AES_BLOCK_SIZE
+           && EVP_EncryptFinal_ex(ectx,final_buf,&flen)==1
+           && flen == 0;
+    }
+    EVP_CIPHER_CTX_free(ectx);
+    OPENSSL_cleanse(passphrase_hash,sizeof(passphrase_hash));
+    if(!ok){
+        OPENSSL_cleanse(&affkey_seg,sizeof(affkey_seg)); // erase the temp data
+        return -1;
+    }
 
     /* Write this to a segment */
-    if(af_update_seg(af,AF_AFFKEY,0,(const u_char *)&affkey_seg,sizeof(affkey_seg))) return -1;
-    memset((unsigned char *)&affkey_seg,0,sizeof(affkey_seg)); // erase the temp data
+    int r = af_update_seg(af,AF_AFFKEY,0,(const u_char *)&affkey_seg,sizeof(affkey_seg));
+    OPENSSL_cleanse(&affkey_seg,sizeof(affkey_seg)); // erase the temp data
+    if(r) return -1;
     return 0;
 #endif
 #if !defined(HAVE_AES_ENCRYPT)
@@ -253,24 +371,51 @@ int  af_get_aes_key_from_passphrase(AFFILE *af,const char *passphrase,
 	return AF_ERROR_NO_SHA256;
     }
 
-    /* Try to decrypt the key */
-
-    AES_KEY dkey;
-    AES_set_decrypt_key(passphrase_hash,256,&dkey);
-    AES_decrypt(affkey_seg.affkey_aes256,
-		affkey_seg.affkey_aes256,&dkey);
-    AES_decrypt(affkey_seg.affkey_aes256+AES_BLOCK_SIZE,
-		affkey_seg.affkey_aes256+AES_BLOCK_SIZE,&dkey);
-    AES_decrypt(affkey_seg.zeros_aes256,affkey_seg.zeros_aes256,&dkey);
+    /* Try to decrypt the key.
+     * (AES-256-ECB, three 16-byte blocks, via the stable EVP API --
+     * the legacy AES_set_decrypt_key/AES_decrypt are deprecated since
+     * OpenSSL 3.0. The result is byte-identical to the legacy code.)
+     */
+    EVP_CIPHER_CTX *dctx = EVP_CIPHER_CTX_new();
+    if(!dctx){
+        OPENSSL_cleanse(passphrase_hash,sizeof(passphrase_hash));
+        OPENSSL_cleanse(&affkey_seg,sizeof(affkey_seg)); // erase the temp data
+        return AF_ERROR_NO_AES;
+    }
+    int dlen1 = 0, dlen2 = 0, dlen3 = 0, flen = 0, dok = 0;
+    unsigned char final_buf[AFF_AES_BLOCK_SIZE];
+    if(EVP_DecryptInit_ex(dctx,EVP_aes_256_ecb(),NULL,passphrase_hash,NULL)==1 &&
+       EVP_CIPHER_CTX_set_padding(dctx,0)==1){	// must be called after Init_ex
+        dok =  EVP_DecryptUpdate(dctx,affkey_seg.affkey_aes256,&dlen1,
+                                 affkey_seg.affkey_aes256,AFF_AES_BLOCK_SIZE)==1
+            && dlen1 == AFF_AES_BLOCK_SIZE
+            && EVP_DecryptUpdate(dctx,affkey_seg.affkey_aes256+AFF_AES_BLOCK_SIZE,&dlen2,
+                                 affkey_seg.affkey_aes256+AFF_AES_BLOCK_SIZE,AFF_AES_BLOCK_SIZE)==1
+            && dlen2 == AFF_AES_BLOCK_SIZE
+            && EVP_DecryptUpdate(dctx,affkey_seg.zeros_aes256,&dlen3,
+                                 affkey_seg.zeros_aes256,AFF_AES_BLOCK_SIZE)==1
+            && dlen3 == AFF_AES_BLOCK_SIZE
+            && EVP_DecryptFinal_ex(dctx,final_buf,&flen)==1
+            && flen == 0;
+    }
+    EVP_CIPHER_CTX_free(dctx);
+    OPENSSL_cleanse(passphrase_hash,sizeof(passphrase_hash));
+    if(!dok){
+        OPENSSL_cleanse(&affkey_seg,sizeof(affkey_seg)); // erase the temp data
+        return AF_ERROR_NO_AES;
+    }
 
     /* See if its zero? */
     for(u_int i=0;i<sizeof(affkey_seg.zeros_aes256);i++){
-	if(affkey_seg.zeros_aes256[i]) return AF_ERROR_WRONG_PASSPHRASE;
+	if(affkey_seg.zeros_aes256[i]){
+	    OPENSSL_cleanse(&affkey_seg,sizeof(affkey_seg));
+	    return AF_ERROR_WRONG_PASSPHRASE;
+	}
     }
 
 
     memcpy(affkey,affkey_seg.affkey_aes256,32);    /* copy out the result */
-    memset((unsigned char *)&affkey_seg,0,sizeof(affkey_seg)); // erase the temp data
+    OPENSSL_cleanse(&affkey_seg,sizeof(affkey_seg)); // erase the temp data
     return 0;
 #endif
 #if !defined(HAVE_AES_ENCRYPT)
@@ -317,6 +462,12 @@ int  af_use_aes_passphrase(AFFILE *af,const char *passphrase)
 {
     af_invalidate_vni_cache(af);
     if(passphrase==0 && !(af->openflags & O_RDWR)){
+#ifdef HAVE_AES_ENCRYPT
+	EVP_CIPHER_CTX_free(af->crypto->ekey);
+	af->crypto->ekey = 0;
+	EVP_CIPHER_CTX_free(af->crypto->dkey);
+	af->crypto->dkey = 0;
+#endif
 	af->crypto->sealing_key_set = 0;
 	return 0;
     }
