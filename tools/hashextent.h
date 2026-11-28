@@ -18,10 +18,15 @@
 #include <set>
 #include <algorithm>
 
-/* Support OpenSSL before 1.1.0 */
-#if OPENSSL_VERSION_NUMBER < 0x10100000L || defined(LIBRESSL_VERSION_NUMBER)
+/* Support OpenSSL before 1.1.0 and LibreSSL before 2.7.0 */
+#if (OPENSSL_VERSION_NUMBER < 0x10100000L && !defined(LIBRESSL_VERSION_NUMBER)) || \
+    (defined(LIBRESSL_VERSION_NUMBER) && LIBRESSL_VERSION_NUMBER < 0x2070000fL)
+#ifndef EVP_MD_CTX_new
 #define EVP_MD_CTX_new EVP_MD_CTX_create
+#endif
+#ifndef EVP_MD_CTX_free
 #define EVP_MD_CTX_free EVP_MD_CTX_destroy
+#endif
 #endif
 
 using std::string;

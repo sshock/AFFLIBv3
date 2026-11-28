@@ -222,28 +222,29 @@ AC_CHECK_LIB([crypto],[EVP_get_digestbyname],,
 
 AC_CHECK_LIB([md],[MD5])		# if libmd is available, get it
 
-AC_CHECK_FUNCS([PEM_read_bio_RSA_PUBKEY])
+AC_CHECK_FUNCS([PEM_read_bio_RSA_PUBKEY des_read_pw_string EVP_read_pw_string EVP_MD_size])
 
-dnl Detect the OpenSSL version in use, and whether the deprecated low-level
-dnl MD5/SHA1/AES APIs are still visible in the installed headers.
-dnl Works with OpenSSL 1.0.2, 1.1.1, 3.x and 4.x.
+dnl Detect the OpenSSL version in use (works with OpenSSL 1.0.2, 1.1.1,
+dnl 3.x, 4.x and LibreSSL, including when cross-compiling).
 AX_OPENSSL_VERSION
 
 dnl The crypto code is written against the stable EVP API (EVP_MD_CTX,
-dnl EVP_CIPHER_CTX), which is identical on OpenSSL 1.0.2, 1.1.1, 3.x and 4.x.
+dnl EVP_CIPHER_CTX), which is supported on OpenSSL 1.0.2, 1.1.1, 3.x, 4.x
+dnl and LibreSSL.
 dnl Define HAVE_MD5 / HAVE_SHA1 / HAVE_AES_ENCRYPT -- previously derived from
 dnl the now-deprecated low-level MD5/SHA1/AES symbols -- from probes of the
 dnl EVP symbols instead. This keeps the build clean on OpenSSL 3.x and 4.x
-dnl (including no-deprecated builds) and working on OpenSSL 1.0.2/1.1.1.
-AC_CHECK_FUNCS([EVP_MD_CTX_new EVP_MD_CTX_free EVP_DigestInit_ex EVP_DigestUpdate EVP_DigestFinal_ex])
-AC_CHECK_FUNCS([EVP_CIPHER_CTX_new EVP_CIPHER_CTX_free EVP_EncryptInit_ex EVP_EncryptUpdate EVP_EncryptFinal_ex EVP_DecryptInit_ex EVP_DecryptUpdate EVP_DecryptFinal_ex EVP_CIPHER_CTX_set_padding])
+dnl (including no-deprecated builds) and working on OpenSSL 1.0.2/1.1.1
+dnl (where EVP_MD_CTX_create/destroy are used) and LibreSSL.
+AC_CHECK_FUNCS([EVP_MD_CTX_new EVP_MD_CTX_free EVP_MD_CTX_create EVP_MD_CTX_destroy EVP_DigestInit_ex EVP_DigestUpdate EVP_DigestFinal_ex])
+AC_CHECK_FUNCS([EVP_CIPHER_CTX_new EVP_CIPHER_CTX_free EVP_CIPHER_CTX_copy EVP_EncryptInit_ex EVP_EncryptUpdate EVP_EncryptFinal_ex EVP_DecryptInit_ex EVP_DecryptUpdate EVP_DecryptFinal_ex EVP_CIPHER_CTX_set_padding])
 AC_CHECK_FUNCS([EVP_md5 EVP_sha1 EVP_sha256 EVP_aes_128_cbc EVP_aes_256_cbc EVP_aes_256_ecb RAND_bytes])
 
-AS_IF([test "$ac_cv_func_EVP_md5" = "yes" && test "$ac_cv_func_EVP_MD_CTX_new" = "yes"],
+AS_IF([test "$ac_cv_func_EVP_md5" = "yes" && (test "$ac_cv_func_EVP_MD_CTX_new" = "yes" || test "$ac_cv_func_EVP_MD_CTX_create" = "yes")],
 	[AC_DEFINE([HAVE_MD5],1,[Define to 1 if OpenSSL provides MD5 through the EVP API])])
-AS_IF([test "$ac_cv_func_EVP_sha1" = "yes" && test "$ac_cv_func_EVP_MD_CTX_new" = "yes"],
+AS_IF([test "$ac_cv_func_EVP_sha1" = "yes" && (test "$ac_cv_func_EVP_MD_CTX_new" = "yes" || test "$ac_cv_func_EVP_MD_CTX_create" = "yes")],
 	[AC_DEFINE([HAVE_SHA1],1,[Define to 1 if OpenSSL provides SHA1 through the EVP API])])
-AS_IF([test "$ac_cv_func_EVP_aes_256_cbc" = "yes" && test "$ac_cv_func_EVP_CIPHER_CTX_new" = "yes"],
+AS_IF([test "$ac_cv_func_EVP_aes_256_cbc" = "yes" && test "$ac_cv_func_EVP_CIPHER_CTX_new" = "yes" && test "$ac_cv_func_EVP_CIPHER_CTX_copy" = "yes"],
 	[AC_DEFINE([HAVE_AES_ENCRYPT],1,[Define to 1 if OpenSSL provides AES-256 through the EVP API])])
 
 ################################################################

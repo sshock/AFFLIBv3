@@ -641,7 +641,10 @@ int object_put(string bucket,string path,
 {
     unsigned char md5[16];
     memset(md5,0,sizeof(md5));
-    af_MD5((const unsigned char *)buf,buflen,md5);
+    if(af_MD5((const unsigned char *)buf,buflen,md5)!=0){
+	errno = EIO;
+	return -1;
+    }
     for(int i=0;i<s3_retry_max;i++){
 	s3_object_put_retry_count = i;
 	if(i>0){

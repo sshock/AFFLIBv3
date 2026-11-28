@@ -325,13 +325,15 @@ int convert(const char *infile,char *outfile)
     EVP_MD_CTX *md5ctx = EVP_MD_CTX_new();
     EVP_MD_CTX *sha1ctx = EVP_MD_CTX_new();
     if(!md5ctx || !sha1ctx){
+	EVP_MD_CTX_free(md5ctx);
+	EVP_MD_CTX_free(sha1ctx);
 	af_close(a_out);
 	af_close(a_in);
 	return -1;
     }
     {
-        const EVP_MD *md5_md   = EVP_get_digestbyname("MD5");
-        const EVP_MD *sha1_md  = EVP_get_digestbyname("SHA1");
+        const EVP_MD *md5_md   = EVP_md5();
+        const EVP_MD *sha1_md  = EVP_sha1();
         if(!md5_md || !sha1_md ||
            EVP_DigestInit_ex(md5ctx,md5_md,NULL)!=1 ||
            EVP_DigestInit_ex(sha1ctx,sha1_md,NULL)!=1){
@@ -446,8 +448,10 @@ int convert(const char *infile,char *outfile)
 	    if(pagenum != prev_pagenum + 1) hash_valid = false;
 	    
 	    if(hash_valid && vni.supports_metadata){
-		EVP_DigestUpdate(md5ctx,data,data_len);
-		EVP_DigestUpdate(sha1ctx,data,data_len);
+		if(EVP_DigestUpdate(md5ctx,data,data_len)!=1 ||
+		   EVP_DigestUpdate(sha1ctx,data,data_len)!=1){
+		    errx(1,"EVP_DigestUpdate failed");
+		}
 		prev_pagenum = pagenum;
 	    }
 	    last_byte_in_image = (int64_t)image_pagesize * pagenum + (int64_t)data_len;
@@ -472,8 +476,10 @@ int convert(const char *infile,char *outfile)
 		    err(1,"af_write");
 		}
 		if(vni.supports_metadata){
-		    EVP_DigestUpdate(md5ctx,data,data_len);
-		    EVP_DigestUpdate(sha1ctx,data,data_len);
+		    if(EVP_DigestUpdate(md5ctx,data,data_len)!=1 ||
+		       EVP_DigestUpdate(sha1ctx,data,data_len)!=1){
+			errx(1,"EVP_DigestUpdate failed");
+		    }
 		}
 	    }
 	    if(data_len<0) err(1,"af_read");
@@ -491,14 +497,19 @@ int convert(const char *infile,char *outfile)
     /* Write out the new hash if it is valid */
     if(hash_valid && vni.supports_metadata){
 	u_char md5_buf[32],sha1_buf[40];
+	unsigned int md5_len = 0, sha1_len = 0;
 	char buf[256];
-	EVP_DigestFinal_ex(md5ctx,md5_buf,NULL);
+	if(EVP_DigestFinal_ex(md5ctx,md5_buf,&md5_len)!=1 || md5_len!=16){
+	    errx(1,"EVP_DigestFinal_ex (MD5) failed");
+	}
 	if(af_update_seg(a_out,AF_MD5,0,md5_buf,16) && errno!=ENOTSUP){
 	    err(1,"Could not update AF_MD5");
 	}
 	if(!opt_quiet) printf("md5: %s\n",af_hexbuf(buf,sizeof(buf),md5_buf,16,1));
 
-	EVP_DigestFinal_ex(sha1ctx,sha1_buf,NULL);
+	if(EVP_DigestFinal_ex(sha1ctx,sha1_buf,&sha1_len)!=1 || sha1_len!=20){
+	    errx(1,"EVP_DigestFinal_ex (SHA1) failed");
+	}
 	if(af_update_seg(a_out,AF_SHA1,0,sha1_buf,20) && errno!=ENOTSUP){
 	    err(1,"Could not update AF_SHA1");
 	}

@@ -371,7 +371,12 @@ int affcopy(char *infile,vector<string> &outfiles)
 
 	/* Calculate the MD5 of this segment and remember it in the map */
 	md5blob md5;
-	af_MD5((const unsigned char *)segbuf,seglen,md5.buf);
+	if(af_MD5((const unsigned char *)segbuf,seglen,md5.buf)!=0){
+	    free(segbuf);
+	    unlink_outfiles(outfiles);
+	    errx(1,"Cannot compute MD5 hash for segment '%s' in %s.",
+		 segname,af_filename(ain));
+	}
 	hashMap[segname] = md5;
 
 	/* See if this is a page; if so, it is handled specially */
@@ -525,7 +530,12 @@ int affcopy(char *infile,vector<string> &outfiles)
 		 * (But don't do this for preened segments.
 		 */
 		unsigned char md5_read[16];
-		af_MD5((const unsigned char *)segbuf,seglen,md5_read);
+		if(af_MD5((const unsigned char *)segbuf,seglen,md5_read)!=0){
+		    free(segbuf);
+		    unlink_outfiles(outfiles);
+		    errx(1,"Cannot compute MD5 hash for segment '%s' in %s.",
+			 segname,af_filename(aout->af));
+		}
 		if(memcmp(hashMap[segname].buf,md5_read,16)!=0){
 		    unlink_outfiles(outfiles);
 		    errx(1,"Hash read from %s for segment %s doesn't validate.",
