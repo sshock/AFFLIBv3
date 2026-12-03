@@ -22,6 +22,25 @@ then
   exit 0
 fi
 
+if [ -r /usr/bin/zypper ] ; 
+then
+
+  echo you are running on a system with zypper.
+
+  zypper refresh
+
+  # General build tools:
+  zypper install -y make gcc gcc-c++ 
+
+  # Libraries required for AFFLIB:
+  zypper install -y zlib-devel libopenssl-devel ncurses-devel 
+  zypper install -y libcurl-devel libexpat-devel readline-devel
+
+  # Libraries if you want to make a release:
+  zypper install -y automake  autoconf libtool
+  exit 0
+fi
+
 if [ -r /usr/bin/yum ] ; 
 then
   #================================================================
